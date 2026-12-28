@@ -101,9 +101,15 @@ struct touch_slot {
     int id = -1;
 };
 
+/* Where a surface's input lands in the Android display: android = local * k
+ * + (x, y), in Android pixels. k == 0 means display->scale, the identity
+ * mapping every surface had before scale_on_resize. clamp keeps input from a
+ * letterbox bar on the display's edge instead of off it. */
 struct layerFrame {
     int x;
     int y;
+    double k = 0;
+    bool clamp = false;
 };
 
 struct handleExt {
@@ -114,6 +120,7 @@ struct handleExt {
 };
 
 struct waydroid_hwc_composer_device_1;
+struct window_decoration;
 
 struct buffer_metadata {
     uint32_t height;
@@ -233,6 +240,18 @@ struct wl_conn {
     struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
     struct wl_data_device_manager *data_device_manager;
     struct wl_data_device *data_device;
+    struct zxdg_decoration_manager_v1 *decoration_manager = nullptr;
+    struct wp_cursor_shape_manager_v1 *cursor_shape_manager = nullptr;
+    struct wp_cursor_shape_device_v1 *cursor_shape_device = nullptr;
+
+    /* The pointer is over our own title bar or resize border (see
+     * decoration.h): its events drive the decoration, never Android. Written
+     * on the wayland thread; the cursor handlers read it in hwc_set. */
+    std::atomic<bool> pointer_on_decoration {false};
+    /* Touch point that went down on a decoration surface, or -1. */
+    int decoration_touch_id = -1;
+    /* F11 toggled fullscreen; swallow its release too. */
+    bool fullscreen_key_down = false;
 
     /* Host format/modifier advertisement of this connection. */
     std::unordered_set<uint32_t> formats;
@@ -347,6 +366,42 @@ struct window {
     std::string taskID;
 
     std::atomic<bool> configured;
+
+    /* Title bar and resize border, when persist.waydroid.decorations asks
+     * for them. Full UI window only. Destroyed first in ~window. */
+    std::unique_ptr<window_decoration> decoration;
+
+    /* xdg_toplevel states from the last configure. */
+    bool maximized = false;
+    bool fullscreen = false;
+    bool tiled = false;
+
+    /* persist.waydroid.scale_on_resize: this window shows the fixed-size
+     * Android display scaled (letterboxed) into whatever size the host gives
+     * it, instead of resizing the display. */
+    bool scaled = false;
+
+    /* Size of the content area (window minus our title bar) from the last
+     * configure that gave one; 0 until then. Written on the configure path,
+     * consumed by window_apply_frame on the compose thread. */
+    int pending_content_width = 0;
+    int pending_content_height = 0;
+    /* Last content size while neither maximized, fullscreen nor tiled: where
+     * a window goes back to when the host leaves the size to us (0x0). */
+    int floating_content_width = 0;
+    int floating_content_height = 0;
+    /* A configure arrived that window_apply_frame has not caught up with. */
+    std::atomic<bool> frame_dirty {false};
+
+    /* What window_apply_frame last settled on: the content area, and where
+     * the Android display sits in it. Android logical units * view_scale =
+     * surface units; (view_x, view_y) is the letterbox offset. Identity unless
+     * scaled. Guarded by windowsMutex. */
+    int content_width = 0;
+    int content_height = 0;
+    double view_scale = 1.0;
+    int view_x = 0;
+    int view_y = 0;
 
     /* First task-stream buffer posted before the initial xdg configure was
      * acked; attached from the configure handler (xdg-shell forbids attaching
@@ -730,6 +785,10 @@ struct display {
     int height;
     int full_width;
     int full_height;
+    /* persist.waydroid.scale_on_resize: once calibrated, width/height never
+     * change again (no hotplug, so Android never restarts or relayouts); the
+     * full UI window scales the display to its own size instead. */
+    bool scale_on_resize = false;
     int req_width;
     int req_height;
     int refresh;
@@ -798,6 +857,24 @@ handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
 
 void
 snapshot_inactive_app_window(struct display *display, struct window *window);
+
+/* The pointer is over the decoration on ctl (the connection the cursor
+ * handler draws on) and the decoration gives it a cursor of its own
+ * (wp_cursor_shape_v1): Android's cursor must stay off it, or it replaces
+ * the decoration's on every frame. Without cursor-shape Android's cursor is
+ * left up, which beats no cursor at all. */
+inline bool
+decoration_has_cursor(const struct display *display)
+{
+    const struct wl_conn *ctl = display->ctl.get();
+    return ctl && ctl->pointer_on_decoration && ctl->cursor_shape_manager;
+}
+
+/* Bring windows that manage their own frame (decorations, scale_on_resize)
+ * in line with their last configure. hwc_set calls this with windowsMutex
+ * held, before applying layers and committing. */
+void
+apply_window_frames(struct display *display);
 
 struct display *
 create_display(const char* gralloc);
