@@ -518,7 +518,8 @@ static void apply_surface_damage(hwc_layer_1 *hwc_layer, surface_context &surfac
     });
 }
 
-static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 *hwc_layer, size_t hwc_layer_index, surface_context &surface_context, std::shared_ptr<buffer> buf = nullptr) {
+/* px_per_unit: Android pixels per surface unit; 0 for display->scale. */
+static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 *hwc_layer, size_t hwc_layer_index, surface_context &surface_context, std::shared_ptr<buffer> buf = nullptr, double px_per_unit = 0) {
     constexpr int acquireWarningMS = 100;
     int res = -1;
 
@@ -539,7 +540,8 @@ static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pd
     // Scaling can only be supported correctly with wp_viewport
     if (surface_context.viewport) {
         surface_context.set_crop(rect_apply_transform(hwc_layer->sourceCropf, hwc_layer->transform));
-        surface_context.set_display_frame(hwc_layer->displayFrame, pdev->display->scale);
+        surface_context.set_display_frame(hwc_layer->displayFrame,
+                                          px_per_unit > 0 ? px_per_unit : pdev->display->scale);
     } else {
         surface_context.set_buffer_scale(pdev->display->scale);
     }
@@ -588,26 +590,42 @@ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 
 
     auto &window_layer = window->get_next_layer();
 
-    if (apply_hwc_layer_to_surface_context(pdev, hwc_layer, hwc_layer_index, window_layer, buf) != 0) {
+    /* Android pixels per surface unit. Only a scale_on_resize window strays
+     * from display->scale: the display keeps its size and is drawn at
+     * view_scale, view_x/view_y into the window (window_apply_frame). */
+    const bool rescaled = window->view_scale != 1.0;
+    const double px = pdev->display->scale / window->view_scale;
+
+    if (apply_hwc_layer_to_surface_context(pdev, hwc_layer, hwc_layer_index, window_layer, buf,
+                                           rescaled ? px : 0) != 0) {
         return -1;
     }
 
     window_layer.set_position(
-        floor(hwc_layer->displayFrame.left / pdev->display->scale),
-        floor(hwc_layer->displayFrame.top / pdev->display->scale)
+        window->view_x + floor(hwc_layer->displayFrame.left / px),
+        window->view_y + floor(hwc_layer->displayFrame.top / px)
     );
 
     if (window->input_region) {
         wl_region_add(window->input_region,
-                      -WINDOW_DECORATION_OUTSET + floor(hwc_layer->displayFrame.left / pdev->display->scale),
-                      -WINDOW_DECORATION_OUTSET + floor(hwc_layer->displayFrame.top / pdev->display->scale),
-                      2*WINDOW_DECORATION_OUTSET + ceil((hwc_layer->displayFrame.right - hwc_layer->displayFrame.left) / pdev->display->scale),
-                      2*WINDOW_DECORATION_OUTSET + ceil((hwc_layer->displayFrame.bottom - hwc_layer->displayFrame.top) / pdev->display->scale));
+                      window->view_x - WINDOW_DECORATION_OUTSET + floor(hwc_layer->displayFrame.left / px),
+                      window->view_y - WINDOW_DECORATION_OUTSET + floor(hwc_layer->displayFrame.top / px),
+                      2*WINDOW_DECORATION_OUTSET + ceil((hwc_layer->displayFrame.right - hwc_layer->displayFrame.left) / px),
+                      2*WINDOW_DECORATION_OUTSET + ceil((hwc_layer->displayFrame.bottom - hwc_layer->displayFrame.top) / px));
     }
 
     window->conn->layers[window_layer.surface] = {
             .x = hwc_layer->displayFrame.left,
-            .y = hwc_layer->displayFrame.top };
+            .y = hwc_layer->displayFrame.top,
+            .k = rescaled ? px : 0 };
+    /* Input on the letterbox bars lands on the background: map it through
+     * the same transform and keep it on the display's edge. */
+    if (window->scaled && window->dedicated_background_surface && window->surface != window_layer.surface)
+        window->conn->layers[window->surface] = {
+                .x = -int(std::lround(window->view_x * px)),
+                .y = -int(std::lround(window->view_y * px)),
+                .k = px,
+                .clamp = true };
 
     if (window->conn->presentation) {
         auto feedback = wp_presentation_feedback(window->conn->presentation, window_layer.surface);
@@ -856,6 +874,8 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
     mode->cleanup_stale_windows(pdev, contents);
 
     reset_per_commit_state_window(pdev);
+    /* Before the layers: a resize moves where they go. */
+    apply_window_frames(pdev->display);
 
     bool found_cursor = false;
     for (size_t l = 0; l < contents->numHwLayers; l++) {
@@ -1346,7 +1366,9 @@ int wl_cursor_cursor_handler::apply_cursor(waydroid_hwc_composer_device_1* pdev,
             ALOGE("Failed to prepare cursur surface");
             return -1;
         }
-        set_cursor(pdev->display);
+        /* Over our title bar or border the decoration owns the cursor. */
+        if (!decoration_has_cursor(pdev->display))
+            set_cursor(pdev->display);
     } else if (hwc_layer->acquireFenceFd != -1) {
         /* Not rendering the cursor still leaves us owning its fence */
         close(hwc_layer->acquireFenceFd);
@@ -1355,7 +1377,7 @@ int wl_cursor_cursor_handler::apply_cursor(waydroid_hwc_composer_device_1* pdev,
 }
 
 int wl_cursor_cursor_handler::reset_cursor(waydroid_hwc_composer_device_1* pdev) {
-    if (pdev->display->ctl->pointer) {
+    if (pdev->display->ctl->pointer && !decoration_has_cursor(pdev->display)) {
         wl_pointer_set_cursor(pdev->display->ctl->pointer, pdev->display->ctl->pointer_enter_serial,
                               nullptr,
                               0,

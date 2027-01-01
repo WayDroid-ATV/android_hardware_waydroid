@@ -83,6 +83,9 @@
 #include "idle-inhibit-unstable-v1-client-protocol.h"
 #include "fractional-scale-v1-client-protocol.h"
 #include "xdg-activation-v1-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "decoration.h"
 
 using ::android::hardware::hidl_string;
 
@@ -258,6 +261,15 @@ xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
 
     window->configured = true;
 
+    /* Windows that draw their own frame redo it on the compose thread, which
+     * already holds windowsMutex and commits right after (see
+     * apply_window_frames). Not here: this can run while hwc_set destroys
+     * the window. */
+    if (window->decoration || window->scaled) {
+        window->frame_dirty = true;
+        window->conn->dpy->want_frame.store(true);
+    }
+
     /* First task-stream buffer posted before this configure: attach it now
      * (post_task_buffer must not wait for the configure, see there). */
     attach_pending_stream_buffer(window);
@@ -271,6 +283,12 @@ void choose_width_height(struct display* display, int32_t hint_width, int32_t hi
     char property[PROPERTY_VALUE_MAX];
     int width = hint_width;
     int height = hint_height;
+
+    /* scale_on_resize: the size picked at calibration is the size for good.
+     * Every later change would be a hotplug, and on A16 a hotplug can take
+     * system_server (and so all of Android) down with it. */
+    if (display->scale_on_resize && display->width && display->height)
+        return;
 
     // Ignore hint it requested
     if (property_get("persist.waydroid.width", property, nullptr) > 0) {
@@ -299,7 +317,15 @@ finished_calibrating(struct display *d)
         property_set("ro.sf.lcd_density", lcd_density.c_str());
     }
 
-    choose_width_height(d, d->req_width, d->req_height);
+    int width = d->req_width, height = d->req_height;
+    /* scale_on_resize: size Android for the whole output, so fullscreen is
+     * 1:1 and a smaller window just scales it down. persist.waydroid.width
+     * and height still win. */
+    if (d->scale_on_resize && d->full_width > 0 && d->full_height > 0 && d->scale > 0) {
+        width = int(std::lround(d->full_width / d->scale));
+        height = int(std::lround(d->full_height / d->scale));
+    }
+    choose_width_height(d, width, height);
 }
 
 /* A uinput FIFO is one Android input device for the whole HAL, not a property
@@ -430,6 +456,37 @@ layer_offset(struct wl_conn *conn, struct wl_surface *surface)
     return it == conn->layers.end() ? layerFrame{0, 0} : it->second;
 }
 
+/* Surface-local input coordinates to Android pixels. */
+static void
+surface_to_android(struct wl_conn *conn, struct wl_surface *surface,
+                   wl_fixed_t sx, wl_fixed_t sy, int *x, int *y)
+{
+    struct display *display = conn->dpy;
+    const struct layerFrame off = layer_offset(conn, surface);
+
+    if (off.k <= 0) {
+        /* Unscaled: exactly the mapping this always was. */
+        *x = wl_fixed_to_int(sx);
+        *y = wl_fixed_to_int(sy);
+        if (display->scale != 1) {
+            *x = int(*x * display->scale);
+            *y = int(*y * display->scale);
+        }
+        *x += off.x;
+        *y += off.y;
+        return;
+    }
+
+    *x = int(wl_fixed_to_double(sx) * off.k) + off.x;
+    *y = int(wl_fixed_to_double(sy) * off.k) + off.y;
+    if (off.clamp) {
+        const int max_x = std::max(0, int(floor(display->width * display->scale)) - 1);
+        const int max_y = std::max(0, int(floor(display->height * display->scale)) - 1);
+        *x = std::clamp(*x, 0, max_x);
+        *y = std::clamp(*y, 0, max_y);
+    }
+}
+
 /* Input lands on whichever surface the compositor picked: a toplevel or one of
  * its layer subsurfaces. Both carry their window as user data, but a freed
  * proxy's memory can be handed back out by another connection's next
@@ -455,6 +512,34 @@ window_for_surface(struct wl_conn *conn, struct wl_surface *surface)
             if (layer.surface == surface)
                 return window.get();
         }
+    }
+    return nullptr;
+}
+
+/* The window whose title bar or resize border this is. Caller must hold
+ * windowsMutex. */
+static struct window *
+window_for_decoration_surface(struct wl_conn *conn, struct wl_surface *surface)
+{
+    if (!surface)
+        return nullptr;
+    for (auto const &[key, window] : conn->dpy->windows) {
+        (void)key;
+        if (window->conn == conn && decoration_owns_surface(window->decoration.get(), surface))
+            return window.get();
+    }
+    return nullptr;
+}
+
+/* The one decorated window of a connection (the full UI). Caller must hold
+ * windowsMutex. */
+static struct window *
+window_with_decoration(struct wl_conn *conn)
+{
+    for (auto const &[key, window] : conn->dpy->windows) {
+        (void)key;
+        if (window->conn == conn && window->decoration)
+            return window.get();
     }
     return nullptr;
 }
@@ -576,6 +661,7 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
     struct display *display = window->conn->dpy;
 
     bool is_activated = false;
+    bool is_maximized = false, is_fullscreen = false, is_tiled = false;
 #ifdef XDG_TOPLEVEL_STATE_SUSPENDED
     bool is_suspended = false;
 #endif
@@ -585,12 +671,24 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
         for (size_t i = 0; i < count; i++) {
             if (state[i] == XDG_TOPLEVEL_STATE_ACTIVATED)
                 is_activated = true;
+            else if (state[i] == XDG_TOPLEVEL_STATE_MAXIMIZED)
+                is_maximized = true;
+            else if (state[i] == XDG_TOPLEVEL_STATE_FULLSCREEN)
+                is_fullscreen = true;
+            else if (state[i] == XDG_TOPLEVEL_STATE_TILED_LEFT
+                     || state[i] == XDG_TOPLEVEL_STATE_TILED_RIGHT
+                     || state[i] == XDG_TOPLEVEL_STATE_TILED_TOP
+                     || state[i] == XDG_TOPLEVEL_STATE_TILED_BOTTOM)
+                is_tiled = true;
 #ifdef XDG_TOPLEVEL_STATE_SUSPENDED
             else if (state[i] == XDG_TOPLEVEL_STATE_SUSPENDED)
                 is_suspended = true;
 #endif
         }
     }
+    window->maximized = is_maximized;
+    window->fullscreen = is_fullscreen;
+    window->tiled = is_tiled;
 
     /* Rising edge of ACTIVATED: the host compositor (Lomiri) just gave this
      * toplevel focus, e.g. the user tapped its entry in the staged switcher.
@@ -661,11 +759,31 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
     }
 #endif
 
+    const bool is_floating = !is_maximized && !is_fullscreen && !is_tiled;
     if (width <= 1 || height <= 1) {
 		/* Compositor is deferring to us */
         /* or invalid during calibration */
+        /* A self-framed window goes back to its own floating size, like
+         * unmaximizing anything else does. */
+        if (is_floating) {
+            window->pending_content_width = window->floating_content_width;
+            window->pending_content_height = window->floating_content_height;
+        }
 		return;
 	}
+
+    /* The host sizes the window geometry, which includes our title bar. */
+    if (window->decoration) {
+        height -= decoration_title_height(window->decoration.get(), is_fullscreen);
+        if (height <= 1)
+            return;
+    }
+    window->pending_content_width = width;
+    window->pending_content_height = height;
+    if (is_floating) {
+        window->floating_content_width = width;
+        window->floating_content_height = height;
+    }
 
     /* A task toplevel's configure describes its card, not the Android
      * display. Lomiri sizes each card differently in the spread, and a tiling
@@ -687,7 +805,7 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
          * whole window, takes the decoration off again for the content, saves
          * that in its per-app window store, and starts the next launch from
          * it -- 480x400 down to 480x103 over a few app starts. */
-        if (window->conn->wm_base
+        if (window->conn->wm_base && !window->decoration && !window->scaled
                 && (display->width != width || display->height != height))
             xdg_surface_set_window_geometry(window->xdg_surface, 0, 0,
                                             display->width, display->height);
@@ -711,40 +829,43 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
 static bool
 send_key_event(display *data, uint32_t key, wl_keyboard_key_state state);
 
+/* A toplevel was closed, by the host or by our own close button. Takes the
+ * window's identity by value: the binder calls run without windowsMutex
+ * (hwc_set holds the adapter lock while it waits for it), and the window can
+ * be gone by the time the lock is taken again. */
 static void
-xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
+handle_window_close(struct wl_conn *conn, const std::string taskID, const std::string appID)
 {
-    struct window *window = (struct window *)data;
-    struct display *display = window->conn->dpy;
+    struct display *display = conn->dpy;
 
     ALOGI("compositor closed toplevel task=%s app=%s",
-          window->taskID.c_str(), window->appID.c_str());
+          taskID.c_str(), appID.c_str());
 
     // simulate user input to restart idle timeout (TODO: find a better way)
-    send_key_event(window->conn->dpy, 0, WL_KEYBOARD_KEY_STATE_PRESSED);
-    send_key_event(window->conn->dpy, 0, WL_KEYBOARD_KEY_STATE_RELEASED);
+    send_key_event(display, 0, WL_KEYBOARD_KEY_STATE_PRESSED);
+    send_key_event(display, 0, WL_KEYBOARD_KEY_STATE_RELEASED);
 
     if (display->task != nullptr) {
-        if (window->taskID != "none") {
-            if (window->taskID == "0") {
+        if (taskID != "none") {
+            if (taskID == "0") {
                 property_set("waydroid.active_apps", "none");
                 display->task->removeAllVisibleRecentTasks();
             } else {
-                display->task->removeTask(stoi(window->taskID));
+                display->task->removeTask(stoi(taskID));
             }
         }
     }
 
-    std::scoped_lock lock(window->conn->dpy->windowsMutex);
+    std::scoped_lock lock(display->windowsMutex);
     std::string key;
-    if (window->taskID != "0" && window->taskID != "none") {
-        key = window->taskID;
+    if (taskID != "0" && taskID != "none") {
+        key = taskID;
         /* Two-phase close: the card is gone host-side, but the task entry
          * stays marked closing until WMS confirms with taskRemoved, so
          * teardown frames (or a reused task ID) can't recreate it. */
         auto &task = display->tasks[key];
         if (task.appID.empty())
-            task.appID = window->appID;
+            task.appID = appID;
         task.closing = true;
         task.closing_since = std::chrono::steady_clock::now();
 
@@ -755,7 +876,7 @@ xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
         if (detach_task_conn(display, (uint32_t)stoul(key)))
             return;
     } else {
-        key = window->appID;
+        key = appID;
     }
     display->windows.erase(key);
 
@@ -768,6 +889,13 @@ xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
         ALOGI("last toplevel closed by compositor, forcing wayland reconnect");
         shutdown(wl_display_get_fd(display->ctl->display), SHUT_RDWR);
     }
+}
+
+static void
+xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
+{
+    struct window *window = (struct window *)data;
+    handle_window_close(window->conn, window->taskID, window->appID);
 }
 
 static const struct xdg_toplevel_listener xdg_toplevel_listener = {
@@ -949,6 +1077,9 @@ void window::minimize() {
 }
 
 window::~window() {
+    /* Its xdg_toplevel_decoration must not outlive the toplevel, and its
+     * subsurfaces are children of ours. */
+    decoration.reset();
     if (xdg_toplevel)
         xdg_toplevel_destroy(xdg_toplevel);
     if (xdg_surface)
@@ -1026,6 +1157,91 @@ static const struct wl_surface_listener surface_listener = {
     .leave = surface_handle_leave,
 };
 
+/* Size everything a self-framed window (decoration, scale_on_resize) draws
+ * for the content size its last configure settled on: the background, which
+ * doubles as the letterbox, the title bar and border, the window geometry,
+ * and where the Android display sits in the content area. Caller holds
+ * windowsMutex, or owns a window nobody else can see yet, and commits
+ * window->surface afterwards. */
+static void
+window_apply_frame(struct window *window)
+{
+    struct display *display = window->conn->dpy;
+
+    int width, height;
+    if (window->scaled && window->pending_content_width > 0 && window->pending_content_height > 0) {
+        width = window->pending_content_width;
+        height = window->pending_content_height;
+    } else if (window->scaled && display->width > 0 && display->height > 0) {
+        /* Floating, and no size of its own yet: the display's, unless that
+         * is about the whole output (the scale_on_resize default), which
+         * would hang off the screen once the title bar is on. */
+        double fit = 1.0;
+        if (display->full_width > 0 && display->full_height > 0 && display->scale > 0)
+            fit = std::min(1.0, 0.8 * std::min(display->full_width / display->scale / display->width,
+                                               display->full_height / display->scale / display->height));
+        width = int(std::lround(display->width * fit));
+        height = int(std::lround(display->height * fit));
+    } else if (display->width > 0 && display->height > 0) {
+        /* Not scaled: the content is the display, whatever size it took. */
+        width = display->width;
+        height = display->height;
+    } else if (display->req_width > 0 && display->req_height > 0) {
+        /* Still calibrating. */
+        width = display->req_width;
+        height = display->req_height;
+    } else if (display->full_width > 0 && display->full_height > 0 && display->scale > 0) {
+        /* Calibrating, and the host has offered no size at all (Sway, for
+         * one, ignores maximize). Whatever is committed now is the window's
+         * natural size there, so make it a real one. */
+        width = int(std::lround(0.8 * display->full_width / display->scale));
+        height = int(std::lround(0.8 * display->full_height / display->scale));
+    } else {
+        return;
+    }
+
+    waydroid_deco::Fit fit;
+    if (window->scaled)
+        fit = waydroid_deco::fit_content(display->width, display->height, width, height);
+    if (fit.scale != window->view_scale || fit.x != window->view_x || fit.y != window->view_y) {
+        ALOGI("full UI window %dx%d shows the %dx%d display at %.3fx, offset %d,%d",
+              width, height, display->width, display->height, fit.scale, fit.x, fit.y);
+        window->view_scale = fit.scale;
+        window->view_x = fit.x;
+        window->view_y = fit.y;
+        /* The layers move with it, and they are only placed in hwc_set. */
+        display->want_frame.store(true);
+    }
+    window->content_width = width;
+    window->content_height = height;
+
+    if (window->dedicated_background_surface && window->viewport) {
+        wp_viewport_set_destination(window->viewport, width, height);
+        struct wl_region *region = wl_compositor_create_region(window->conn->compositor);
+        wl_region_add(region, 0, 0, width, height);
+        wl_surface_set_opaque_region(window->surface, region);
+        wl_region_destroy(region);
+    }
+
+    int top = 0;
+    if (window->decoration) {
+        decoration_update(window->decoration.get(), width, height);
+        top = decoration_title_height(window->decoration.get(), window->fullscreen);
+    }
+    if (window->xdg_surface)
+        xdg_surface_set_window_geometry(window->xdg_surface, 0, -top, width, height + top);
+}
+
+void
+apply_window_frames(struct display *display)
+{
+    for (auto &[key, window] : display->windows) {
+        (void)key;
+        if ((window->decoration || window->scaled) && window->frame_dirty.exchange(false))
+            window_apply_frame(window.get());
+    }
+}
+
 std::unique_ptr<window>
 window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, std::string taskID, hwc_color_t color, bool sync_configure)
 {
@@ -1093,6 +1309,13 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
     // Set appID
     window->set_app_id(std::move(appID));
 
+    /* The full UI window can carry a title bar (persist.waydroid.decorations).
+     * Before the first commit: xdg-decoration requires it. */
+    const bool full_ui_window = conn->is_ctl && window->taskID == "0";
+    if (full_ui_window)
+        window->decoration = decoration_create(window.get());
+    window->scaled = full_ui_window && display->scale_on_resize && conn->wm_base;
+
     /* Maximize must come after title/app_id: Mir handles set_maximized
      * immediately and creates the scene surface right there, so anything not
      * yet sent is missing from the creation params. qtmir snapshots app_id at
@@ -1101,6 +1324,11 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
     if (display->isMaximized || calibrating) {
         window->set_maximize(true);
     }
+    /* persist.waydroid.fullscreen: cover the panels and the dock too.
+     * Toggle with F11 (persist.waydroid.fullscreen_key). */
+    if (full_ui_window && window->xdg_toplevel
+            && property_get_bool("persist.waydroid.fullscreen", false))
+        xdg_toplevel_set_fullscreen(window->xdg_toplevel, nullptr);
 
     wl_surface_commit(window->surface);
     if (sync_configure) {
@@ -1129,6 +1357,11 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
         wl_surface_attach(window->surface, buf, 0, 0);
         if (window->viewport && display->req_width && display->req_height)
             wp_viewport_set_destination(window->viewport, display->req_width, display->req_height);
+        /* This commit maps the window, so its geometry has to add up already:
+         * Weston, for one, disconnects a maximized client whose geometry is
+         * not the size it configured, and the title bar is part of it. */
+        if (window->decoration || window->scaled)
+            window_apply_frame(window.get());
         wl_surface_commit(window->surface);
         wl_display_roundtrip(conn->display);
 
@@ -1153,7 +1386,8 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
      * with the display size; a task card is whatever size the host gave it,
      * and claiming the display size here is what starts the shrink ratchet
      * (see xdg_toplevel_handle_configure). */
-    if (conn->wm_base && (calibrating || taskID == "0" || taskID == "none"))
+    if (conn->wm_base && (calibrating || taskID == "0" || taskID == "none")
+            && !window->decoration && !window->scaled)
         xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
 
     struct wl_region *region = wl_compositor_create_region(conn->compositor);
@@ -1178,6 +1412,10 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
         window->dedicated_background_surface = false;
         window->layers.emplace_back(window->surface, window->viewport);
         wl_shm_pool_destroy(pool);
+        if (window->decoration || window->scaled) {
+            window_apply_frame(window.get());
+            window->frame_dirty = false;
+        }
         wl_surface_commit(window->surface);
         return window;
     } else if (!use_subsurfaces) {
@@ -1197,6 +1435,12 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
     wl_surface_damage(window->surface, 0, 0, INT32_MAX, INT32_MAX);
     wp_viewport_set_source(window->viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(1), wl_fixed_from_int(1));
     wp_viewport_set_destination(window->viewport, display->width, display->height);
+
+    /* After the background is up: it is also the letterbox. */
+    if (window->decoration || window->scaled) {
+        window_apply_frame(window.get());
+        window->frame_dirty = false;
+    }
     wl_surface_commit(window->surface);
 
     return window;
@@ -1950,6 +2194,37 @@ keyboard_handle_leave(void *data, struct wl_keyboard *,
     }
 }
 
+/* F11 toggles fullscreen on the full UI window, so it can cover the panels
+ * and the dock (persist.waydroid.fullscreen_key, on by default). Returns
+ * whether the key was ours; Android then never sees it, release included. */
+static bool
+handle_fullscreen_key(struct wl_conn *conn, bool pressed)
+{
+    if (!pressed) {
+        const bool ours = conn->fullscreen_key_down;
+        conn->fullscreen_key_down = false;
+        return ours;
+    }
+    if (!conn->is_ctl || !property_get_bool("persist.waydroid.fullscreen_key", true))
+        return false;
+
+    struct display *display = conn->dpy;
+    std::scoped_lock lock(display->windowsMutex);
+    for (auto const &[key, window] : display->windows) {
+        (void)key;
+        if (window->conn != conn || window->taskID != "0" || !window->xdg_toplevel)
+            continue;
+        if (window->fullscreen)
+            xdg_toplevel_unset_fullscreen(window->xdg_toplevel);
+        else
+            xdg_toplevel_set_fullscreen(window->xdg_toplevel, nullptr);
+        wl_display_flush(conn->display);
+        conn->fullscreen_key_down = true;
+        return true;
+    }
+    return false;
+}
+
 static void
 keyboard_handle_key(void *data, struct wl_keyboard *,
                     uint32_t, uint32_t, uint32_t key,
@@ -1958,6 +2233,8 @@ keyboard_handle_key(void *data, struct wl_keyboard *,
     if (key == KEY_POWER)
         return;
     struct wl_conn *conn = (struct wl_conn *)data;
+    if (key == KEY_F11 && handle_fullscreen_key(conn, state == WL_KEYBOARD_KEY_STATE_PRESSED))
+        return;
     send_key_event(conn->dpy, key, (enum wl_keyboard_key_state)state);
 }
 
@@ -1989,7 +2266,7 @@ static void gesture_swipe_end(struct wl_conn* conn);
 static void
 pointer_handle_enter(void *data, struct wl_pointer *,
                      uint32_t serial, struct wl_surface *surface,
-                     wl_fixed_t, wl_fixed_t)
+                     wl_fixed_t sx, wl_fixed_t sy)
 {
     if (!surface) {
         // The surface this enter event corresponds to was already destroyed
@@ -2000,13 +2277,25 @@ pointer_handle_enter(void *data, struct wl_pointer *,
     struct display *display = conn->dpy;
     conn->pointer_surface = surface;
     conn->pointer_enter_serial = serial;
+
+    /* Our own title bar or border: the pointer drives the decoration until
+     * it leaves, and Android hears nothing of it. */
+    std::scoped_lock lock(display->windowsMutex);
+    struct window *window = window_for_decoration_surface(conn, surface);
+    conn->pointer_on_decoration = window != nullptr;
+
     /* The cursor handler is ctl's: it draws on ctl's surfaces and answers with
      * ctl's serial, so a task connection's enter must not drive it. Android's
      * own cursor images are therefore not shown over a streamed card; the host
      * draws its own pointer there. It can also be null between a ctl
-     * disconnect and hwc_set recreating it. */
-    if (conn->is_ctl && display->cursor_handler)
+     * disconnect and hwc_set recreating it. Over our decoration, the
+     * decoration puts up its own cursor where it can. */
+    if (conn->is_ctl && display->cursor_handler && !decoration_has_cursor(display))
         display->cursor_handler->on_cursor_enter(display);
+
+    if (window)
+        decoration_pointer_enter(window->decoration.get(), surface,
+                                 wl_fixed_to_double(sx), wl_fixed_to_double(sy));
 }
 
 static void
@@ -2015,6 +2304,13 @@ pointer_handle_leave(void *data, struct wl_pointer *,
 {
     struct wl_conn *conn = (struct wl_conn *)data;
     struct display *display = conn->dpy;
+    if (conn->pointer_on_decoration) {
+        conn->pointer_on_decoration = false;
+        std::scoped_lock lock(display->windowsMutex);
+        struct window *window = window_for_decoration_surface(conn, conn->pointer_surface);
+        if (window)
+            decoration_pointer_leave(window->decoration.get());
+    }
     conn->pointer_surface = NULL;
 }
 
@@ -2029,6 +2325,15 @@ pointer_handle_motion(void *data, struct wl_pointer *,
     int x, y;
     unsigned int res, n = 0;
 
+    if (conn->pointer_on_decoration) {
+        std::scoped_lock lock(display->windowsMutex);
+        struct window *window = window_for_decoration_surface(conn, conn->pointer_surface);
+        if (window)
+            decoration_pointer_motion(window->decoration.get(), conn->pointer_surface,
+                                      wl_fixed_to_double(sx), wl_fixed_to_double(sy));
+        return;
+    }
+
     if (ensure_pipe(display, INPUT_POINTER))
         return;
 
@@ -2039,15 +2344,7 @@ pointer_handle_motion(void *data, struct wl_pointer *,
         ALOGE("%s:%d error in touch clock_gettime: %s",
               __FILE__, __LINE__, strerror(errno));
     }
-    x = wl_fixed_to_int(sx);
-    y = wl_fixed_to_int(sy);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
-    const struct layerFrame off = layer_offset(conn, conn->pointer_surface);
-    x += off.x;
-    y += off.y;
+    surface_to_android(conn, conn->pointer_surface, sx, sy, &x, &y);
 
     ADD_EVENT(EV_ABS, ABS_X, x);
     ADD_EVENT(EV_ABS, ABS_Y, y);
@@ -2101,7 +2398,7 @@ handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
 
 static void
 pointer_handle_button(void *data, struct wl_pointer *,
-                      uint32_t, uint32_t, uint32_t button,
+                      uint32_t serial, uint32_t time, uint32_t button,
                       uint32_t state)
 {
     struct wl_conn *conn = (struct wl_conn *)data;
@@ -2109,6 +2406,25 @@ pointer_handle_button(void *data, struct wl_pointer *,
     struct input_event event[2];
     struct timespec rt;
     unsigned int res, n = 0;
+
+    if (conn->pointer_on_decoration) {
+        DecorationAction action = DecorationAction::None;
+        std::string taskID, appID;
+        {
+            std::scoped_lock lock(display->windowsMutex);
+            struct window *window = window_for_decoration_surface(conn, conn->pointer_surface);
+            if (window) {
+                action = decoration_pointer_button(window->decoration.get(), serial, time, button,
+                                                   state == WL_POINTER_BUTTON_STATE_PRESSED);
+                taskID = window->taskID;
+                appID = window->appID;
+            }
+        }
+        /* Off the lock: closing asks Android to drop its tasks. */
+        if (action == DecorationAction::Close)
+            handle_window_close(conn, taskID, appID);
+        return;
+    }
 
     if (ensure_pipe(display, INPUT_POINTER))
         return;
@@ -2143,6 +2459,9 @@ pointer_handle_axis(void *data, struct wl_pointer *,
     int move;
     double fVal = wl_fixed_to_double(value) / 10.0f;
     double step = 1.0f;
+
+    if (conn->pointer_on_decoration)
+        return;
 
     if (ensure_pipe(display, INPUT_POINTER))
         return;
@@ -2304,7 +2623,7 @@ clear_touch_ids(const struct wl_conn *conn)
 
 static void
 touch_handle_down(void *data, struct wl_touch *,
-          uint32_t, uint32_t, struct wl_surface *surface,
+          uint32_t serial, uint32_t, struct wl_surface *surface,
           int32_t id, wl_fixed_t x_w, wl_fixed_t y_w)
 {
     if (!surface) {
@@ -2318,6 +2637,17 @@ touch_handle_down(void *data, struct wl_touch *,
     struct timespec rt;
     int x, y;
     unsigned int res, n = 0;
+
+    {
+        std::scoped_lock lock(display->windowsMutex);
+        struct window *window = window_for_decoration_surface(conn, surface);
+        if (window) {
+            conn->decoration_touch_id = id;
+            decoration_touch_down(window->decoration.get(), surface, serial,
+                                  wl_fixed_to_double(x_w), wl_fixed_to_double(y_w));
+            return;
+        }
+    }
 
     if (ensure_pipe(display, INPUT_TOUCH))
         return;
@@ -2334,15 +2664,7 @@ touch_handle_down(void *data, struct wl_touch *,
        ALOGE("%s:%d error in touch clock_gettime: %s",
             __FILE__, __LINE__, strerror(errno));
     }
-    x = wl_fixed_to_int(x_w);
-    y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
-    }
-    const struct layerFrame off = layer_offset(conn, surface);
-    x += off.x;
-    y += off.y;
+    surface_to_android(conn, surface, x_w, y_w, &x, &y);
 
     ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
     ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, touch_id);
@@ -2365,6 +2687,24 @@ touch_handle_up(void *data, struct wl_touch *,
     struct input_event event[3];
     struct timespec rt;
     unsigned int res, n = 0;
+
+    if (id == conn->decoration_touch_id) {
+        conn->decoration_touch_id = -1;
+        DecorationAction action = DecorationAction::None;
+        std::string taskID, appID;
+        {
+            std::scoped_lock lock(display->windowsMutex);
+            struct window *window = window_with_decoration(conn);
+            if (window) {
+                action = decoration_touch_up(window->decoration.get());
+                taskID = window->taskID;
+                appID = window->appID;
+            }
+        }
+        if (action == DecorationAction::Close)
+            handle_window_close(conn, taskID, appID);
+        return;
+    }
 
     int touch_id = flush_touch_id(conn, id);
     // Might not exist if we discarded the down event due to a NULL surface
@@ -2399,6 +2739,10 @@ touch_handle_motion(void *data, struct wl_touch *,
     int x, y;
     unsigned int res, n = 0;
 
+    /* A finger on the title bar is the host's to move the window with. */
+    if (id == conn->decoration_touch_id)
+        return;
+
     int touch_id = get_touch_id(conn, id);
     // Might not exist if we discarded the down event due to a NULL surface
     if (touch_id != -1) {
@@ -2409,17 +2753,9 @@ touch_handle_motion(void *data, struct wl_touch *,
             ALOGE("%s:%d error in touch clock_gettime: %s",
                   __FILE__, __LINE__, strerror(errno));
         }
-        x = wl_fixed_to_int(x_w);
-        y = wl_fixed_to_int(y_w);
-        if (display->scale != 1) {
-            x = int(x * display->scale);
-            y = int(y * display->scale);
-        }
         auto ts = conn->touch_surfaces.find(id);
-        const struct layerFrame off =
-            layer_offset(conn, ts == conn->touch_surfaces.end() ? nullptr : ts->second);
-        x += off.x;
-        y += off.y;
+        surface_to_android(conn, ts == conn->touch_surfaces.end() ? nullptr : ts->second,
+                           x_w, y_w, &x, &y);
 
         ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
         ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, touch_id);
@@ -2448,6 +2784,8 @@ touch_handle_cancel(void *data, struct wl_touch *)
     struct timespec rt;
     unsigned int res, n;
     int i, id;
+
+    conn->decoration_touch_id = -1;
 
     if (ensure_pipe(display, INPUT_TOUCH))
         return;
@@ -2773,8 +3111,13 @@ seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t wl_caps)
         conn->gesturePoints[0] = conn->gesturePoints[1] = -1;
         wl_pointer_add_listener(conn->pointer, &pointer_listener, conn);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && conn->pointer) {
+        if (conn->cursor_shape_device) {
+            wp_cursor_shape_device_v1_destroy(conn->cursor_shape_device);
+            conn->cursor_shape_device = nullptr;
+        }
         wl_pointer_destroy(conn->pointer);
         conn->pointer = NULL;
+        conn->pointer_on_decoration = false;
     }
 
     if ((caps & WL_SEAT_CAPABILITY_KEYBOARD) && !conn->keyboard) {
@@ -3121,15 +3464,7 @@ tablet_tool_motion(void *data, struct zwp_tablet_tool_v2 *,
             ALOGE("%s:%d error in touch clock_gettime: %s",
                   __FILE__, __LINE__, strerror(errno));
         }
-        x = wl_fixed_to_int(x_w);
-        y = wl_fixed_to_int(y_w);
-        if (display->scale != 1) {
-            x = int(x * display->scale);
-            y = int(y * display->scale);
-        }
-        const struct layerFrame off = layer_offset(conn, conn->tablet_surface);
-        x += off.x;
-        y += off.y;
+        surface_to_android(conn, conn->tablet_surface, x_w, y_w, &x, &y);
 
         ADD_EVENT(EV_ABS, ABS_X, x);
         ADD_EVENT(EV_ABS, ABS_Y, y);
@@ -3332,8 +3667,10 @@ registry_handle_global(void *data, struct wl_registry *registry,
         (struct wl_subcompositor*)wl_registry_bind(registry,
                 id, &wl_subcompositor_interface, 1);
     } else if (strcmp(interface, "xdg_wm_base") == 0) {
+        /* v2 for the tiled states, which the title bar follows. Nothing
+         * new to listen for: v2 adds no events. */
         conn->wm_base = (struct xdg_wm_base*)wl_registry_bind(registry,
-                id, &xdg_wm_base_interface, 1);
+                id, &xdg_wm_base_interface, std::min(version, 2U));
         xdg_wm_base_add_listener(conn->wm_base, &xdg_wm_base_listener, conn);
     } else if(strcmp(interface, "wl_shell") == 0) {
         conn->shell = (struct wl_shell *)wl_registry_bind(
@@ -3408,6 +3745,13 @@ registry_handle_global(void *data, struct wl_registry *registry,
             conn->data_device = wl_data_device_manager_get_data_device(conn->data_device_manager, conn->seat);
             clipboard_watch_conn(conn);
         }
+    } else if (strcmp(interface, zxdg_decoration_manager_v1_interface.name) == 0) {
+        conn->decoration_manager = (struct zxdg_decoration_manager_v1 *)wl_registry_bind(registry, id,
+                &zxdg_decoration_manager_v1_interface, 1);
+    } else if (strcmp(interface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+        conn->cursor_shape_manager = (struct wp_cursor_shape_manager_v1 *)wl_registry_bind(registry, id,
+                &wp_cursor_shape_manager_v1_interface, 1);
+        ALOGI("cursor-shape: the host has wp_cursor_shape_v1");
     } else if (strcmp(interface, "gtk_shell1") == 0) {
         if (version < 6)
             conn->supports_cursor_viewport = false;
@@ -3674,6 +4018,12 @@ static void reset_wayland_globals(struct wl_conn *conn) {
     conn->fractional_scale_manager = nullptr;
     conn->data_device_manager = nullptr;
     conn->data_device = nullptr;
+    conn->decoration_manager = nullptr;
+    conn->cursor_shape_manager = nullptr;
+    conn->cursor_shape_device = nullptr;
+    conn->pointer_on_decoration = false;
+    conn->decoration_touch_id = -1;
+    conn->fullscreen_key_down = false;
 }
 
 /* Tear down everything that belongs to the connection and reconnect,
@@ -3833,6 +4183,13 @@ static void wl_conn_stop(struct wl_conn *conn) {
 }
 
 static void wl_conn_destroy(struct wl_conn *conn) {
+    if (conn->cursor_shape_device)
+        wp_cursor_shape_device_v1_destroy(conn->cursor_shape_device);
+    if (conn->cursor_shape_manager)
+        wp_cursor_shape_manager_v1_destroy(conn->cursor_shape_manager);
+    if (conn->decoration_manager)
+        zxdg_decoration_manager_v1_destroy(conn->decoration_manager);
+
     if (conn->wm_base)
         xdg_wm_base_destroy(conn->wm_base);
 
@@ -4081,6 +4438,12 @@ create_display(const char *gralloc)
         sem_destroy(&display->egl_done);
         return nullptr;
     }
+
+    /* Scaling the display into the window needs wp_viewporter. */
+    display->scale_on_resize = property_get_bool("persist.waydroid.scale_on_resize", false)
+            && display->ctl->viewporter;
+    if (display->scale_on_resize)
+        ALOGI("scale_on_resize: the Android display keeps its size; the window scales it");
 
     display->task = IWaydroidTask::getService();
     display->deactivate_thread = std::thread(deactivate_worker, display);

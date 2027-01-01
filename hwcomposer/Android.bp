@@ -53,6 +53,8 @@ cc_library_shared {
         "wayland-hwc.cpp",
         "WaydroidClipboard.cpp",
         "WaydroidWindow.cpp",
+        "decoration.cpp",
+        "decoration-render.cpp",
         "egl-tools.cpp",
         "modes/waydroid_mode.cpp",
         "modes/closed.cpp",
@@ -74,8 +76,14 @@ cc_library_shared {
         "-Wall",
         "-Werror",
     ],
-    generated_sources: ["wayland_android_client_protocol_sources"],
-    generated_headers: ["wayland_android_client_protocol_headers"],
+    generated_sources: [
+        "wayland_android_client_protocol_sources",
+        "cursor_shape_client_protocol_sources",
+    ],
+    generated_headers: [
+        "wayland_android_client_protocol_headers",
+        "cursor_shape_client_protocol_headers",
+    ],
 }
 
 // Generate wayland-android protocol source file
@@ -93,4 +101,21 @@ genrule {
     tools: ["wayland_scanner"],
     cmd: "$(location wayland_scanner) client-header < $(in) > $(out)",
     out: ["wayland-android-client-protocol.h"],
+}
+
+// wp_cursor_shape_v1 (wayland-protocols staging), for the resize cursors on
+// the decoration's border. Not in external/wayland-protocols' list yet.
+genrule {
+    name: "cursor_shape_client_protocol_sources",
+    srcs: ["cursor-shape-v1.xml"],
+    tools: ["wayland_scanner"],
+    cmd: "$(location wayland_scanner) private-code < $(in) > $(out)",
+    out: ["cursor-shape-v1-client-protocol.c"],
+}
+genrule {
+    name: "cursor_shape_client_protocol_headers",
+    srcs: ["cursor-shape-v1.xml"],
+    tools: ["wayland_scanner"],
+    cmd: "$(location wayland_scanner) client-header < $(in) > $(out)",
+    out: ["cursor-shape-v1-client-protocol.h"],
 }
